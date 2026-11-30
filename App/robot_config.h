@@ -87,6 +87,8 @@ struct ObserverProfile {
     // Measured output-side free play.  It is diagnostic information, not a
     // coordinate correction.
     float expected_backlash_rad;
+    float backlash_correction_rate_rad_s = 0.02F;
+    float backlash_evidence_time_s = 0.02F;
     float fusion_encoder_weight = 1.0F; // Absolute correction relative to the motor anchor, not per-tick alpha.
 };
 

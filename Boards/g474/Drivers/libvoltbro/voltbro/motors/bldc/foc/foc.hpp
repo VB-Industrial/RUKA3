@@ -56,6 +56,9 @@ struct FOCTarget {
     // Motor-side torque per output-coordinate error; public gains / gear_ratio.
     float angle_kp = 0.0f;
     float velocity_kp = 0.0f;
+    // The application observer supplies angle/velocity errors in native signs.
+    // These bypass the native output fusion; the electrical observer is independent.
+    bool external_errors = false;
 };
 
 struct CurrentLoopSnapshot {
@@ -204,7 +207,8 @@ public:
         return point_type == SetPointType::CURRENT ? target : 0.0F;
     }
     float get_position_target() const {
-        return point_type == SetPointType::UNIVERSAL ? foc_target.angle : get_fusion_angle();
+        return point_type == SetPointType::UNIVERSAL ?
+            foc_target.angle + (foc_target.external_errors ? get_fusion_angle() : 0.0F) : get_fusion_angle();
     }
     void reset_control() {
         q_reg.reset();

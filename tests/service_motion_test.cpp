@@ -389,6 +389,97 @@ int main() {
     assert(supervisor.snapshot().accepted_count==2);
     m.hold(.4F,3501);m.update(3501,.4F,l); assert(near(m.snapshot().target,.4F));
     m.cancel(); assert(!m.update(4000,0,l));
+    // The play coordinate retains partial traversals and requires output confirmation.
+    {
+        BacklashObserver play;
+        play.reset(0, .02F);
+        play.update(.01F, .01F, .001F);
+        assert(play.contact == 1);
+        const float anchor = play.prediction;
+        play.update(-.005F, .01F, .001F);
+        assert(near(play.prediction, anchor) && play.contact == 2);
+        play.update(.003F, .01F, .001F);
+        assert(near(play.prediction, anchor));
+        play.update(-.018F, .01F, .001F);
+        assert(near(play.prediction, anchor) && play.contact == 2);
+        play.update(-.005F, .005F, .001F);
+        assert(play.contact == -1 && near(play.prediction, anchor-.005F));
+        const float reanchor_delta = play.update(0, .009F, .001F);
+        assert(play.prediction <= anchor-.001F+.0001F);
+        assert(near(reanchor_delta,0) && play.external_motion);
+        play.reset(0, .00048F);
+        play.update(.01F, .01F, .00077F);
+        play.update(-.0003F, .01F, .00077F);
+        assert(play.contact == 2);
+        play.reset(0,.00048F);
+        play.update(.01F,.01F,.00077F);
+        float motor = .01F;
+        for(unsigned t=0;t<20000;++t) {
+            const float delta = std::sin(t*.3F)*.00002F;
+            motor += delta;
+            const float encoder = motor+std::sin(t*.7F)*.001F;
+            const float movement = play.update(delta,encoder,.00077F);
+            assert(std::fabs(movement)<=std::fabs(delta)+.00001F);
+            assert(std::fabs(play.prediction-motor)<.001F);
+        }
+        play.reset(1, 0);
+        play.update(.01F, 1.01F, .001F);
+        play.update(.02F, 1.03F, .001F);
+        assert(near(play.prediction, 1.03F));
+    }
+    {
+        EncoderCalibration calibration;
+        calibration.initialize(1, false, 0);
+        encoder_calibration_data data{};
+        data.backlash_steps = 209; // About 0.02 output radians.
+        calibration.import_legacy(data);
+        OutputStateObserver observer({16384,0,1,.1F,2,0,.1F});
+        observer.set_calibration(&calibration);
+        observer.enable_backlash(.02F, 0.0F);
+        observer.update(0, 0, 0);
+        for(unsigned t=1;t<=1000;++t) observer.update(t, 100, 0);
+        assert(std::fabs(observer.snapshot().encoder_error) < .02F);
+        assert(std::fabs(observer.snapshot().fused_velocity) < .0001F);
+        assert(near(observer.snapshot().expected_backlash_rad, 209*6.28318530718F/65536));
+        observer.set_encoder_zero(0);
+        observer.update(0,0,0);
+        observer.update(1,26,26*(6.28318530718F/16384));
+        observer.update(2,26,26*(6.28318530718F/16384)+.003F);
+        for(unsigned t=3;t<=90;++t) observer.update(t,26,26*(6.28318530718F/16384)+.003F);
+        const float before_correction = observer.snapshot().fused_angle;
+        for(unsigned t=91;t<=100;++t) observer.update(t,26,26*(6.28318530718F/16384)+.003F);
+        assert(observer.snapshot().fused_angle < before_correction);
+        assert(std::fabs(observer.snapshot().fused_velocity)<.0001F);
+        data.backlash_steps = 5;
+        calibration.import_legacy(data);
+        observer.enable_backlash(.02F, .02F);
+        observer.set_encoder_zero(0);
+        observer.update(0,0,0);
+        for(unsigned t=1;t<=1000;++t) observer.update(t,26,.01F);
+        for(unsigned t=1001;t<=21000;++t) {
+            const int noise = static_cast<int>((t*17U)%9U)-4;
+            observer.update(t,static_cast<unsigned>(26+noise),.01F+std::sin(t*.8F)*.00002F);
+            assert(std::fabs(observer.snapshot().fused_angle-26*(6.28318530718F/16384))<.003F);
+        }
+        observer.set_encoder_zero(100);
+        observer.update(1001,100,0);
+        assert(near(observer.snapshot().fused_angle,0));
+    }
+    {
+        ServiceMotion contact_hold(joint_profile(1).command,3);
+        assert(contact_hold.set_integral(1,.5F));
+        contact_hold.hold(.1F,0);
+        contact_hold.update(0,0,l);
+        contact_hold.compensate_load(0,0,0,3,l,false,0);
+        contact_hold.compensate_load(1000,0,0,3,l,false,0);
+        assert(near(contact_hold.integral_current(),0));
+        contact_hold.compensate_load(2000,0,0,3,l,true,0);
+        assert(near(contact_hold.integral_current(),.1F));
+        contact_hold.compensate_load(3000,0,0,3,l,false,0);
+        assert(near(contact_hold.integral_current(),.1F));
+        contact_hold.compensate_load(4000,0,0,3,l,false,3);
+        assert(near(contact_hold.integral_current(),0));
+    }
     // J1/J4 encoder correction is a persistent 10% weight, not a slower 100% pull.
     assert(kJ4ObserverProfile.fusion_encoder_weight==.1F);
     assert(kJ1ObserverProfile.fusion_encoder_weight==.1F);

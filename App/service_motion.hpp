@@ -94,26 +94,34 @@ public:
     // PD + feedforward request in amperes, before the motor's current limiter.
     float compensate_load(std::uint32_t now, float position, float base_current,
                           float current_limit, const MechanicalCalibrationSnapshot& limits) {
+        return compensate_load(now, position, base_current, current_limit, limits, true, position);
+    }
+    float compensate_load(std::uint32_t now, float position, float base_current,
+                          float current_limit, const MechanicalCalibrationSnapshot& limits, bool contact, float safety_position) {
         const float dt = integral_clock_valid_ ? (now-integral_updated_)*0.001F : 0;
         integral_updated_ = now; integral_clock_valid_ = true;
         if (ki_ == 0) return 0;
         // Preserve the learned load while moving; learn only with a stationary reference.
         const bool stationary = !trajectory_active_ && state_.velocity == 0;
-        if (stationary) {
+        if (stationary && contact) {
             const float delta = ki_*state_.error*dt;
             const float candidate = std::clamp(integral_current_+delta, -integral_limit_, integral_limit_);
             const float change = candidate-integral_current_;
             const float total = base_current+candidate;
             // Conditional integration: permit unwinding an already saturated request.
             const bool saturated = (total > current_limit && change > 0) || (total < -current_limit && change < 0);
-            const bool blocked = (position >= limits.upper_limit && change > 0) ||
-                                 (position <= limits.lower_limit && change < 0);
+            const bool blocked = (safety_position >= limits.upper_limit && change > 0) ||
+                                 (safety_position <= limits.lower_limit && change < 0);
             if (!saturated && !blocked) integral_current_ = candidate;
         }
         // No learned torque may push farther through a hard boundary.
-        if ((position >= limits.upper_limit && integral_current_ > 0) ||
-            (position <= limits.lower_limit && integral_current_ < 0)) integral_current_ = 0;
-        return integral_current_*outward_command_scale(integral_current_, position, limits);
+        if ((safety_position >= limits.upper_limit && integral_current_ > 0) ||
+            (safety_position <= limits.lower_limit && integral_current_ < 0)) integral_current_ = 0;
+        return integral_current_*outward_command_scale(integral_current_, safety_position, limits);
+    }
+    void refresh_error(float position) {
+        if (state_.mode == ServiceMotionMode::position || state_.mode == ServiceMotionMode::hold || state_.mode == ServiceMotionMode::servo)
+            state_.error = state_.target-position;
     }
     bool trajectory_active() const { return trajectory_active_; }
     // A register set_pos remains autonomous while holding its final target.
@@ -182,6 +190,9 @@ public:
     }
     // Returns true only when a new board setpoint is due.
     bool update(std::uint32_t now, float position, const MechanicalCalibrationSnapshot& limits) {
+        return update(now, position, limits, position);
+    }
+    bool update(std::uint32_t now, float position, const MechanicalCalibrationSnapshot& limits, float safety_position) {
         if (state_.mode == ServiceMotionMode::idle || now-last_update_ < period_ms()) return false;
         last_update_ = now;
         if (state_.mode == ServiceMotionMode::servo) state_.torque = requested_torque_;
@@ -207,7 +218,7 @@ public:
             state_.torque = requested_torque_;
         }
         if (state_.mode == ServiceMotionMode::position || state_.mode == ServiceMotionMode::hold || state_.mode == ServiceMotionMode::servo) {
-            const float limited = soft_limited_target(state_.target, position, limits);
+            const float limited = soft_limited_target(state_.target, safety_position, limits);
             if (limited != state_.target) {
                 state_.target = limited;
                 state_.velocity = 0;
@@ -216,8 +227,8 @@ public:
                 if (state_.mode == ServiceMotionMode::hold) state_.goal = limited;
             }
             state_.error = state_.target-position;
-            state_.velocity *= outward_command_scale(state_.velocity, position, limits);
-            state_.torque *= outward_command_scale(state_.torque, position, limits);
+            state_.velocity *= outward_command_scale(state_.velocity, safety_position, limits);
+            state_.torque *= outward_command_scale(state_.torque, safety_position, limits);
         }
         return true;
     }

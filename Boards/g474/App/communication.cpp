@@ -68,26 +68,39 @@ void update_service_motion() {
     const auto now = HAL_GetTick();
     const auto& output = output_observer.snapshot();
     const auto& limits = mechanical_calibration.snapshot();
-    if (!service_controller.update(now, output.fused_angle, limits)) return;
+    const float safety_angle = profile.index == 1 ? output.encoder_unwrapped : output.fused_angle;
+    const bool updated = service_controller.update(now, output.fused_angle, limits, safety_angle);
+    if constexpr (profile.index == 1) {
+        static std::uint32_t previous_control_ms = 0;
+        if (!updated && now == previous_control_ms) return;
+        previous_control_ms = now;
+        service_controller.refresh_error(output.fused_angle);
+    } else if (!updated) return;
     if (service_motion.mode == ruka3::ServiceMotionMode::voltage) {
         motor.set_voltage_point(direction * profile.motor_command_sign * service_motion.target *
-            ruka3::outward_command_scale(service_motion.target, output.fused_angle, limits));
+            ruka3::outward_command_scale(service_motion.target, safety_angle, limits));
     } else if (service_motion.mode == ruka3::ServiceMotionMode::current) {
         motor.set_current_point(direction * service_motion.target *
-            ruka3::outward_command_scale(service_motion.target, output.fused_angle, limits));
+            ruka3::outward_command_scale(service_motion.target, safety_angle, limits));
     } else {
         const auto local = ruka3::wrapped_position_target(service_motion);
         const float amp_to_torque = profile.motor.torque_const * profile.gear_ratio;
         const float base_current = ruka3::position_current_request(service_motion, output.fused_velocity,
             profile.motor.torque_const, profile.gear_ratio);
         const float current_limit = std::min(profile.motor.nominal_current, profile.motor.torque_limit/amp_to_torque);
-        const float load_current = service_controller.compensate_load(now, output.fused_angle, base_current, current_limit, limits);
-        motor.set_foc_point({.torque = direction * (local.torque + load_current*amp_to_torque),
-            .angle = motor.get_fusion_angle() + direction * local.angle_error,
-            .velocity = motor.get_fusion_velocity() + direction * (service_motion.velocity-output.fused_velocity),
+        const float load_current = service_controller.compensate_load(now, output.fused_angle, base_current, current_limit, limits, profile.index != 1 || output.backlash_contact == 1 || output.backlash_contact == -1, safety_angle);
+        const float effort = base_current + load_current;
+        const bool blocked = profile.index == 1 &&
+            ((safety_angle >= limits.upper_limit && effort > 0) ||
+             (safety_angle <= limits.lower_limit && effort < 0));
+        const float safety_scale = blocked ? 0.0F : 1.0F;
+        motor.set_foc_point({.torque = safety_scale * direction * (local.torque + load_current*amp_to_torque),
+            .angle = (profile.index == 1 ? 0.0F : motor.get_fusion_angle()) + direction * local.angle_error,
+            .velocity = (profile.index == 1 ? 0.0F : motor.get_fusion_velocity()) + direction * (service_motion.velocity-output.fused_velocity),
             // Same motor-side gain contract as VBDrive, without a second gear division.
-            .angle_kp = service_motion.kp / profile.gear_ratio,
-            .velocity_kp = service_motion.kd / profile.gear_ratio});
+            .angle_kp = safety_scale * service_motion.kp / profile.gear_ratio,
+            .velocity_kp = safety_scale * service_motion.kd / profile.gear_ratio,
+            .external_errors = profile.index == 1});
     }
 }
 
@@ -155,6 +168,7 @@ void calibration_board_disable() { disarm(); }
 void calibration_board_current(float current) { get_motor().set_current_point(direction * current); }
 void calibration_board_sync() {
     mechanical_calibration.refresh(); get_motor().reset_output_tracking();
+    if constexpr (profile.index == 1) output_observer.enable_backlash(profile.observer.backlash_correction_rate_rad_s, profile.observer.backlash_evidence_time_s);
     output_observer.set_encoder_zero(mechanical_calibration.snapshot().encoder_zero);
     const auto& limits = mechanical_calibration.snapshot();
     if (limits.limits_valid) output_observer.set_calibrated_limits(limits.lower_limit, limits.upper_limit);
@@ -263,6 +277,11 @@ bool read_board_parameter(ParameterId id, ParameterValue& value) {
         a[28] = limits.zero_valid; a[29] = limits.limits_valid;
         a[34] = service_motion.velocity; a[35] = service_motion.goal;
         a[33] = output_observer.snapshot().expected_backlash_rad;
+        if constexpr (profile.index == 1) {
+            const auto& state = output_observer.snapshot();
+            a[18] = state.backlash_prediction; a[19] = state.backlash_gap;
+            a[20] = state.absolute_correction; a[21] = state.backlash_contact;
+        }
         value = a; return true;
     }
     case ParameterId::DRIVER_DIAG: {
@@ -420,6 +439,7 @@ void setup_motor_control() {
     mechanical_calibration.load(profile.output_encoder_zero);
     get_motor().reset_output_tracking();
     output_observer.set_calibration(&mechanical_calibration.core());
+    if constexpr (profile.index == 1) output_observer.enable_backlash(profile.observer.backlash_correction_rate_rad_s, profile.observer.backlash_evidence_time_s);
     output_observer.set_encoder_zero(mechanical_calibration.snapshot().encoder_zero);
     const auto& limits = mechanical_calibration.snapshot();
     if (limits.limits_valid) output_observer.set_calibrated_limits(limits.lower_limit, limits.upper_limit);

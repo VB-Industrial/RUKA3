@@ -425,8 +425,8 @@ void FOC::update() {
             // Adapter already converted P/D to motor-side gains, as in VBDrive.
             // Feed-forward torque retains output-shaft units.
             i_q_set = 1.0f / drive_info.torque_const * (
-                foc_target.angle_kp * std::remainder(foc_target.angle - get_fusion_angle(), pi2) +
-                foc_target.velocity_kp * (foc_target.velocity - get_fusion_velocity()) +
+                foc_target.angle_kp * (foc_target.external_errors ? foc_target.angle : std::remainder(foc_target.angle - get_fusion_angle(), pi2)) +
+                foc_target.velocity_kp * (foc_target.external_errors ? foc_target.velocity : foc_target.velocity - get_fusion_velocity()) +
                 foc_target.torque / gear_ratio_f
             );
         }

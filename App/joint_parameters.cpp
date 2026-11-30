@@ -158,6 +158,10 @@ void update_register_diagnostics(std::uint32_t now) {
             floats[16] = profile.speed_limit > 0 ? profile.speed_limit : unavailable_float;
             floats[17] = static_cast<int>(core.state()); floats[18] = core.progress_percent();
             floats[19] = a[30];
+            if (profile.index == 1) {
+                floats[20] = a[18]; floats[21] = a[19];
+                floats[22] = a[20]; floats[23] = a[21]; floats[24] = a[32];
+            }
             floats[25] = session.raw_min; floats[26] = session.raw_max;
             floats[27] = session.raw_max - session.raw_min; floats[28] = session.max_delta;
         } else if (id == ParameterId::LIMITS) {

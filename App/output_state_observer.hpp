@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <initializer_list>
 #include "encoder_calibration.hpp"
+#include "backlash_observer.hpp"
+#include "robot_config.h"
 
 namespace ruka3 {
 
@@ -33,12 +35,22 @@ struct OutputObserverSnapshot {
     float reversal_peak{};
     std::int8_t motor_direction{};
     float expected_backlash_rad{};
+    float encoder_unwrapped{};
+    float backlash_prediction{};
+    float backlash_gap{};
+    float absolute_correction{};
+    int backlash_contact{};
     bool initialized{};
 };
 
 class OutputStateObserver {
 public:
     explicit constexpr OutputStateObserver(OutputObserverConfig config) : config_(config) {}
+    void enable_backlash(float correction_rate, float evidence_time_s) {
+        backlash_enabled_ = true;
+        correction_rate_ = correction_rate;
+        evidence_time_s_ = evidence_time_s;
+    }
     void set_calibration(const EncoderCalibration* calibration) { calibration_ = calibration; }
 
     void set_encoder_zero(std::uint32_t encoder_zero) {
@@ -73,6 +85,9 @@ public:
             motor_alignment_offset_ = initial_angle - motor_angle;
             motor_unwrapped_angle_ = initial_angle;
             snapshot_.fused_angle = initial_angle;
+            backlash_.reset(initial_angle, calibrated_backlash());
+            correction_ = 0;
+            encoder_evidence_ = initial_angle;
             previous_angle_ = angle;
             previous_motor_angle_ = motor_angle;
             previous_ms_ = now_ms;
@@ -97,6 +112,25 @@ public:
             if (prediction_error_abs > snapshot_.reversal_peak) {
                 snapshot_.reversal_peak = prediction_error_abs;
             }
+            if (backlash_enabled_) {
+                const float previous_evidence = encoder_evidence_;
+                encoder_evidence_ += dt/(evidence_time_s_+dt) * (encoder_unwrapped_angle_-encoder_evidence_);
+                const float motor_output_delta = backlash_.update(motor_delta, encoder_evidence_, corridor);
+                const float physical_delta = backlash_.external_motion ?
+                    encoder_evidence_-previous_evidence : motor_output_delta;
+                const float error = encoder_unwrapped_angle_ - backlash_.prediction - correction_;
+                const float beyond_corridor = absolute(error) > corridor ? error-signed_value(corridor,error) : 0.0F;
+                correction_ += std::clamp(beyond_corridor, -correction_rate_*dt, correction_rate_*dt);
+                predicted_angle = backlash_.prediction + correction_;
+                snapshot_.fused_angle = predicted_angle;
+                snapshot_.encoder_error = encoder_unwrapped_angle_ - predicted_angle;
+                snapshot_.fusion_offset = predicted_angle - (motor_angle + motor_alignment_offset_);
+                snapshot_.fused_velocity += config_.velocity_lpf * (physical_delta/dt-snapshot_.fused_velocity);
+                snapshot_.backlash_prediction = backlash_.prediction;
+                snapshot_.backlash_gap = backlash_.gap;
+                snapshot_.absolute_correction = correction_;
+                snapshot_.backlash_contact = backlash_.contact;
+            } else {
             // Weight against a separate motor anchor. Multiplying each tick's
             // correction by alpha would still converge to the distorted encoder.
             const float weighted_angle = motor_unwrapped_angle_ + config_.fusion_encoder_weight *
@@ -110,18 +144,30 @@ public:
             snapshot_.fusion_offset = predicted_angle - (motor_angle + motor_alignment_offset_);
             const float fused_velocity = (predicted_angle - previous_fused_angle) / dt;
             snapshot_.fused_velocity += config_.velocity_lpf * (fused_velocity - snapshot_.fused_velocity);
+            }
             previous_angle_ = angle;
             previous_motor_angle_ = motor_angle;
             previous_ms_ = now_ms;
             snapshot_.encoder_angle = angle;
         }
         snapshot_.motor_residual = wrap_pi(snapshot_.encoder_angle - motor_angle);
-        snapshot_.expected_backlash_rad = config_.expected_backlash_rad;
+        snapshot_.expected_backlash_rad = backlash_enabled_ ? calibrated_backlash() : config_.expected_backlash_rad;
+        snapshot_.encoder_unwrapped = encoder_unwrapped_angle_;
     }
 
     [[nodiscard]] const OutputObserverSnapshot& snapshot() const { return snapshot_; }
 
 private:
+    float calibrated_backlash() const {
+        return calibration_ && calibration_->has_stored_data() ?
+            calibration_->data().backlash_steps * (kTwoPi / kCalibrationReferenceTicksPerTurn) : 0.0F;
+    }
+    BacklashObserver backlash_;
+    bool backlash_enabled_{};
+    float correction_rate_{};
+    float evidence_time_s_{};
+    float encoder_evidence_{};
+    float correction_{};
     const EncoderCalibration* calibration_{};
     static constexpr float kTwoPi = 6.28318530718F;
     static float wrap_pi(float value) {
